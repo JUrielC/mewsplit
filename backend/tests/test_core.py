@@ -183,6 +183,7 @@ def test_stems_refine_the_final_chords_but_not_the_early_ones(tmp_path: Path, to
 
     monkeypatch.setattr(core, "separate", lambda *a, **k: {"other": source, "vocals": source})
     monkeypatch.setattr(core, "analyze_chords", lambda *a, **k: (btc, 0.0))
+    monkeypatch.setattr(core, "analyze_chords_with_stems", lambda *a, **k: None)
     monkeypatch.setattr(core, "harmonic_chroma", lambda stems, _: chroma if "other" in stems else None)
     monkeypatch.setattr(core, "build_instrumental", lambda *a, **k: None)
 
@@ -191,3 +192,26 @@ def test_stems_refine_the_final_chords_but_not_the_early_ones(tmp_path: Path, to
 
     assert [c.chord for c in early] == ["D#", "A#", "C#"]
     assert [c.chord for c in analysis.chords] == ["D#", "D:(1,#5)", "C#"]
+
+
+def test_stems_reanalyze_final_chords_without_delaying_early_ones(tmp_path: Path, tone, monkeypatch):
+    source = tone("song.wav")
+    early_raw = [{"start": 0.0, "end": 4.0, "chord": "G#:min"}]
+    stem_raw = [
+        {"start": 0.0, "end": 2.0, "chord": "D"},
+        {"start": 2.0, "end": 4.0, "chord": "A"},
+    ]
+
+    monkeypatch.setattr(core, "separate", lambda *a, **k: {"other": source, "bass": source})
+    monkeypatch.setattr(core, "analyze_chords", lambda *a, **k: (early_raw, 15.0))
+    monkeypatch.setattr(core, "analyze_chords_with_stems", lambda *a, **k: (stem_raw, 5.0))
+    monkeypatch.setattr(core, "harmonic_chroma", lambda *a, **k: None)
+    monkeypatch.setattr(core, "bass_notes", lambda *a, **k: None)
+    monkeypatch.setattr(core, "build_instrumental", lambda *a, **k: None)
+
+    early: list[Chord] = []
+    analysis = core.analyze(source, tmp_path, verbose=False, on_chords=early.extend)
+
+    assert [c.chord for c in early] == ["G#:min"]
+    assert [c.chord for c in analysis.chords] == ["D", "A"]
+    assert analysis.tuning_cents == 5.0

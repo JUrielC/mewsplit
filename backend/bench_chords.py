@@ -84,7 +84,7 @@ def _beats(path: Path) -> np.ndarray:
 
 def decoder(
     source: str,
-    self_probability: float | None = None,
+    change_penalty: float | None = None,
     margin: float | None = None,
     overlap: bool = False,
     beats: bool = False,
@@ -94,7 +94,7 @@ def decoder(
 
     - `source`: de dónde salen raíz y tiempos. "large" (170 sumadas por
       familia), "small" (25) o "ensemble" (promedio de ambas).
-    - `self_probability`: Viterbi con esa probabilidad de quedarse; None = argmax.
+    - `change_penalty`: costo de cambio en espacio de probabilidad; None = argmax.
     - `margin`: calidad desde el grande, con ese margen sobre la tríada;
       None = solo mayor/menor.
     - `beats`: decodificar por beats en vez de por frames.
@@ -111,10 +111,10 @@ def decoder(
 
         if beats:
             pooled, owner = beat_pool(families, _beats(path))
-            steps = smooth(pooled, self_probability) if self_probability else pooled.argmax(1)
+            steps = smooth(pooled, change_penalty) if change_penalty else pooled.argmax(1)
             path_ = steps[owner]
         else:
-            path_ = smooth(families, self_probability) if self_probability else families.argmax(1)
+            path_ = smooth(families, change_penalty) if change_penalty else families.argmax(1)
 
         if margin is None:
             return path_to_segments(path_, lambda family, _: family_label(family))
@@ -177,6 +177,31 @@ def _intervals(segments: list[dict]) -> tuple[np.ndarray, list[str]]:
     return intervals, [s["chord"] for s in segments]
 
 
+_FLATS = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#", "Cb": "B", "Fb": "E"}
+
+
+def _root_name(chord: str) -> str:
+    if chord in ("N", "X"):
+        return "N"
+    root = chord.split(":")[0].split("/")[0]
+    return _FLATS.get(root, root)
+
+
+def _event_recall(reference: list[dict], voiced: list[dict]) -> tuple[int, int]:
+    ref_voiced = [s for s in reference if s["chord"] not in ("N", "X") and s["end"] > s["start"]]
+    hits = 0
+    for ref in ref_voiced:
+        ref_root = _root_name(ref["chord"])
+        min_overlap = max(0.09, min(0.25 * (ref["end"] - ref["start"]), 0.25))
+        if any(
+            _root_name(est["chord"]) == ref_root
+            and min(ref["end"], est["end"]) - max(ref["start"], est["start"]) >= min_overlap
+            for est in voiced
+        ):
+            hits += 1
+    return hits, len(ref_voiced)
+
+
 def score(reference: list[dict], estimate: list[dict], beat: float, duration: float) -> dict:
     ref_int, ref_lab = _intervals(reference)
     est_int, est_lab = _intervals(estimate)
@@ -203,6 +228,9 @@ def score(reference: list[dict], estimate: list[dict], beat: float, duration: fl
     result["segmentation"] = float(mir_eval.chord.seg(ref_int, est_int))
 
     voiced = [s for s in estimate if s["chord"] != "N" and s["end"] - s["start"] > 0]
+    event_hits, event_total = _event_recall(reference, voiced)
+    result["event_hits"] = event_hits
+    result["event_total"] = event_total
     result["ghosts"] = sum(1 for s in voiced if s["end"] - s["start"] < beat)
     result["segments"] = len(voiced)
     result["reference_segments"] = len(reference)
@@ -220,6 +248,8 @@ def aggregate(rows: list[dict]) -> dict:
 
     total = sum(r["duration"] for r in rows)
     summary["segmentation"] = sum(r["segmentation"] * r["duration"] for r in rows) / total
+    event_total = sum(r["event_total"] for r in rows)
+    summary["event_recall"] = sum(r["event_hits"] for r in rows) / event_total if event_total else None
     minutes = total / 60.0
     summary["ghosts_per_min"] = sum(r["ghosts"] for r in rows) / minutes
     summary["segments_per_min"] = sum(r["segments"] for r in rows) / minutes
@@ -263,8 +293,8 @@ def run(variants: list[str], limit: int | None, out: Path) -> dict:
 
 
 def print_report(report: dict) -> None:
-    columns = ["root", "majmin", "sevenths", "segmentation", "ghosts_per_min", "segments_per_min"]
-    titles = ["root", "majmin", "sevenths", "segment.", "fantasmas/min", "segmentos/min"]
+    columns = ["root", "majmin", "sevenths", "segmentation", "event_recall", "ghosts_per_min", "segments_per_min"]
+    titles = ["root", "majmin", "sevenths", "segment.", "recall_ev", "fantasmas/min", "segmentos/min"]
     header = f"{'variante':<14}{'conjunto':<12}" + "".join(f"{t:>16}" for t in titles)
     print("\n" + header)
     print("-" * len(header))

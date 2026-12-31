@@ -20,7 +20,13 @@ from pathlib import Path
 import soundfile as sf
 import torch
 
-from mewsplit.chords import analyze_chords, bass_notes, harmonic_chroma, refine_with_stems
+from mewsplit.chords import (
+    analyze_chords,
+    analyze_chords_with_stems,
+    bass_notes,
+    harmonic_chroma,
+    refine_with_stems,
+)
 from mewsplit.separation import (
     DEFAULT_MODEL,
     SIX_STEM_MODEL,
@@ -182,7 +188,9 @@ def analyze(
             chords, tuning_cents = future_chords.result()
 
         if chords:
-            chords = refine_chords(chords, stems, tuning_cents, clock)
+            chords, tuning_cents = refine_chords(
+                audio_path, chords, stems, tuning_cents, large_vocabulary, clock
+            )
 
         instrumental_path = build_instrumental(stems, output_dir, timer=clock)
 
@@ -203,10 +211,22 @@ def analyze(
 
 
 def refine_chords(
-    chords: list[Chord], stems: dict[str, Path], tuning_cents: float | None, clock: Stopwatch
-) -> list[Chord]:
+    audio_path: Path,
+    chords: list[Chord],
+    stems: dict[str, Path],
+    tuning_cents: float | None,
+    large_vocabulary: bool,
+    clock: Stopwatch,
+) -> tuple[list[Chord], float | None]:
     with clock.measure("refine_chords"):
+        reanalyzed = analyze_chords_with_stems(
+            audio_path, stems, large_vocabulary=large_vocabulary
+        )
+        if reanalyzed is not None:
+            raw, tuning_cents = reanalyzed
+        else:
+            raw = [asdict(c) for c in chords]
         chroma = harmonic_chroma(stems, tuning_cents)
         bass = bass_notes(stems, tuning_cents)
-        refined = refine_with_stems([asdict(c) for c in chords], chroma, bass)
-    return [Chord(start=c["start"], end=c["end"], chord=c["chord"]) for c in refined]
+        refined = refine_with_stems(raw, chroma, bass)
+    return [Chord(start=c["start"], end=c["end"], chord=c["chord"]) for c in refined], tuning_cents

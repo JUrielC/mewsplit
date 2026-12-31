@@ -4,28 +4,32 @@ import numpy as np
 import pytest
 
 from mewsplit.chords import (
+    CHANGE_PENALTY,
     CHROMA_HOP,
     FAMILIES,
     FAMILY_N,
     FRAME_SECONDS,
+    MAX_RMS,
     QUALITIES,
     ROOTS,
     SAMPLE_RATE,
     _load,
     assign_quality,
     beat_pool,
+    cap_rms,
     chord_at,
     condense,
     family_label,
     family_of,
+    fuse_family_probabilities,
     most_confident,
     path_to_segments,
     refine_with_stems,
     sharp_fifth_root,
-    with_bass,
     simple_label,
     smooth,
     to_families,
+    with_bass,
 )
 
 SEGMENTS = [
@@ -127,15 +131,69 @@ def test_smoothing_removes_a_one_frame_blip():
     probs = np.array([c] * 10 + [am] + [c] * 10)
 
     assert set(probs.argmax(1)) == {0, 19}
-    assert set(smooth(probs, 0.95)) == {0}
+    assert set(smooth(probs, CHANGE_PENALTY)) == {0}
+
+
+def test_smoothing_blocks_one_frame_high_confidence_spike():
+    c, g, am = np.zeros(FAMILIES), np.zeros(FAMILIES), np.zeros(FAMILIES)
+    c[0], c[FAMILY_N] = 0.95, 0.05
+    g[14], g[FAMILY_N] = 0.95, 0.05
+    am[19], am[0] = 0.95, 0.05
+
+    roundtrip = np.array([c] * 10 + [am] + [c] * 10)
+    assert set(smooth(roundtrip, CHANGE_PENALTY)) == {0}
+
+    transition = np.array([c] * 10 + [am] + [g] * 10)
+    assert 19 not in smooth(transition, CHANGE_PENALTY)
+
+
+def test_smoothing_blocks_two_frame_roundtrip_spike():
+    c, am = np.zeros(FAMILIES), np.zeros(FAMILIES)
+    c[0], c[FAMILY_N] = 0.95, 0.05
+    am[19], am[0] = 0.95, 0.05
+    probs = np.array([c] * 10 + [am] * 2 + [c] * 10)
+
+    assert set(smooth(probs, CHANGE_PENALTY)) == {0}
 
 
 def test_smoothing_keeps_a_sustained_change():
     c, g = np.zeros(FAMILIES), np.zeros(FAMILIES)
     c[0], g[14] = 1.0, 1.0
     probs = np.array([c] * 20 + [g] * 20) * 0.9 + 0.1 / FAMILIES
-    path = smooth(probs, 0.95)
+    path = smooth(probs, CHANGE_PENALTY)
     assert path[0] == 0 and path[-1] == 14
+
+
+def test_smoothing_keeps_short_shared_note_chords():
+    c, am, f = np.zeros(FAMILIES), np.zeros(FAMILIES), np.zeros(FAMILIES)
+    c[0], c[19] = 0.85, 0.15
+    am[19], am[0] = 0.65, 0.25
+    f[10], f[19] = 0.85, 0.15
+
+    passing = np.array([c] * 12 + [am] * 4 + [f] * 12)
+    assert 19 in smooth(passing, CHANGE_PENALTY)[12:16]
+
+    roundtrip = np.array([c] * 12 + [am] * 6 + [c] * 12)
+    assert 19 in smooth(roundtrip, CHANGE_PENALTY)[12:18]
+
+
+def test_smoothing_is_independent_of_state_count():
+    small = np.zeros((26, 25))
+    small[:10, 0] = 0.85
+    small[:10, 5] = 0.15
+    small[10:16, 5] = 0.65
+    small[10:16, 0] = 0.25
+    small[16:, 0] = 0.85
+    small[16:, 5] = 0.15
+
+    large = np.zeros((26, 49))
+    large[:, :25] = small
+
+    assert np.array_equal(smooth(small, CHANGE_PENALTY), smooth(large, CHANGE_PENALTY))
+
+
+def test_smoothing_handles_empty_input():
+    assert smooth(np.zeros((0, FAMILIES)), CHANGE_PENALTY).tolist() == []
 
 
 def test_quality_needs_a_margin_over_the_triad():
@@ -258,3 +316,59 @@ def test_a_bass_outside_the_chord_is_not_shown():
 def test_silence_in_the_bass_does_not_count_against_it():
     assert with_bass("A#", _bass(*["D"] * 4, silent=20)) == "A#/3"
     assert with_bass("A#", _bass(silent=8)) == "A#"
+
+
+def test_cap_rms_scales_loud_audio_and_leaves_quiet_audio_unchanged():
+    quiet = np.full(100, 0.1, dtype=np.float32)
+    assert np.allclose(cap_rms(quiet, MAX_RMS), quiet)
+
+    loud = np.full(100, 0.4, dtype=np.float32)
+    capped = cap_rms(loud, MAX_RMS)
+    assert float(np.sqrt(np.mean(capped ** 2))) == pytest.approx(MAX_RMS)
+    assert cap_rms(np.array([], dtype=np.float32), MAX_RMS).size == 0
+
+
+def test_fuse_family_probabilities_prefers_confident_harmonic_source():
+    orig = _large(G_min=0.4, A_min=0.3, D_maj=0.1)
+    harm = _large(D_maj=0.85, A_maj=0.1)
+    bass = _large(D_maj=0.9, A_maj=0.05)
+
+    families, _ = fuse_family_probabilities(orig, harm, bass)
+    assert family_label(int(families[0].argmax())) == "D"
+
+
+def test_fuse_family_probabilities_preserves_harmonic_silence():
+    orig = _large(G_min=0.35, A_min=0.25)
+    harm = np.zeros((1, 170))
+    harm[0, 169] = 0.95
+    bass = _large(D_maj=0.6)
+
+    families, _ = fuse_family_probabilities(orig, harm, bass)
+    assert int(families[0].argmax()) == FAMILY_N
+
+
+def test_fuse_family_probabilities_keeps_sevenths_out_of_bass_dilution():
+    orig = _large(C_7=0.8, C_maj=0.1)
+    harm = _large(C_7=0.8, C_maj=0.1)
+    bass = _large(C_maj=0.95)
+
+    _, quality_probs = fuse_family_probabilities(orig, harm, bass)
+    assert assign_quality(family_of(0, "maj"), quality_probs, margin=3.0) == "C:7"
+
+
+def test_fuse_family_probabilities_projects_bass_root_without_flipping_minor():
+    orig = _large(C_maj=0.5, A_min=0.45)
+    harm = _large(C_maj=0.5, A_min=0.45)
+    bass = _large(A_maj=0.9, C_maj=0.05)
+
+    families, _ = fuse_family_probabilities(orig, harm, bass)
+    assert family_label(int(families[0].argmax())) == "A:min"
+
+
+def test_fuse_family_probabilities_downweights_uncertain_original_mix():
+    orig = np.vstack([_large(C_maj=0.55, D_maj=0.45)] * 4 + [_large(D_maj=0.85, G_maj=0.1)])
+    harm = np.vstack([_large(D_maj=0.92, A_maj=0.05)] * 4 + [_large(G_maj=0.62, D_maj=0.25)])
+    bass = np.vstack([_large(D_maj=0.9, A_maj=0.05)] * 4 + [_large(G_maj=0.68, D_maj=0.15)])
+
+    families, _ = fuse_family_probabilities(orig, harm, bass)
+    assert family_label(int(families[-1].argmax())) == "G"

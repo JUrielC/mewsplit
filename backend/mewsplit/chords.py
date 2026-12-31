@@ -23,9 +23,8 @@ MODEL = "puar-playground/btc-chord"
 # 170 clases (séptimas, sus, disminuidos) frente a las 25 del vocabulario simple.
 LARGE_VOCABULARY = True
 
-# Medidos en GuitarSet (bench_chords.py). El resultado casi no cambia entre
-# 0.9 y 0.995: no es un ajuste fino que se rompa con otra música.
-SELF_PROBABILITY = 0.99
+# Costo de cambiar de acorde, en frames equivalentes de certeza 100% (~110 ms).
+CHANGE_PENALTY = 1.2
 # Una séptima tiene que pesar 3 veces lo que la tríada para mostrarse. Es
 # conservador a propósito: una séptima inventada choca al tocar encima; una
 # omitida solo suena más simple.
@@ -47,10 +46,10 @@ def analyze_chords(
     desvío de la grabación respecto a La 440, en cents.
 
     Siempre corre el modelo de 170 clases: raíz y tiempos salen de su masa
-    sumada por familia y suavizada con Viterbi; la calidad se decide después,
-    por segmento. `large_vocabulary=False` se queda en mayor/menor, pero
-    sumando el grande, que en GuitarSet acierta más que el checkpoint de 25.
-    Los números de cada decisión están en CLAUDE.md.
+    sumada por familia y suavizada en espacio de probabilidad; la calidad se
+    decide después, por segmento. `large_vocabulary=False` se queda en
+    mayor/menor, pero sumando el grande, que en GuitarSet acierta más que el
+    checkpoint de 25. Los números de cada decisión están en CLAUDE.md.
     """
     _load(True, timer)
 
@@ -65,14 +64,53 @@ def analyze_chords(
             for t in tunings
         }
         probs = candidates[most_confident(candidates)]
-        path = smooth(to_families(probs), SELF_PROBABILITY)
 
-    if not large_vocabulary:
-        segments = path_to_segments(path, lambda family, _: simple_label(family))
+    segments = decode_segments(to_families(probs), probs, large_vocabulary=large_vocabulary)
+    return segments, round(estimated * 100, 1)
+
+
+def analyze_chords_with_stems(
+    audio_path: str | Path,
+    stems: dict[str, Path],
+    large_vocabulary: bool = LARGE_VOCABULARY,
+    timer: Stopwatch | None = None,
+) -> tuple[list[dict], float] | None:
+    """
+    Reanaliza la armonía combinando la mezcla original con los stems sin batería
+    ni voz y el bajo aislado. Devuelve None si no hay stems armónicos.
+    """
+    upper = _sum_stems(stems, HARMONIC_STEMS)
+    bass = load_audio(stems[BASS_STEM]) if BASS_STEM in stems else None
+    if upper is None and bass is None:
+        return None
+
+    _load(True, timer)
+    if upper is not None and bass is not None:
+        length = min(len(upper), len(bass))
+        harmonic = HARMONIC_UPPER_WEIGHT * upper[:length] + bass[:length]
     else:
-        segments = path_to_segments(
-            path, lambda family, frames: assign_quality(family, probs[frames], QUALITY_MARGIN)
+        harmonic = upper if upper is not None else bass
+
+    with _timed(timer, "chords_stems"):
+        estimated = estimate_tuning(harmonic)
+        tunings = {0.0, estimated, estimated - TUNING_SPREAD, estimated + TUNING_SPREAD}
+        candidates = {
+            t: frame_probabilities(harmonic, large_vocabulary=True, overlap=True, tuning=t)
+            for t in tunings
+        }
+        best_tuning = most_confident(candidates)
+        harm_probs = candidates[best_tuning]
+        orig_probs = frame_probabilities(
+            load_audio(audio_path), large_vocabulary=True, overlap=True, tuning=best_tuning
         )
+        bass_probs = (
+            frame_probabilities(bass, large_vocabulary=True, overlap=True, tuning=best_tuning)
+            if bass is not None
+            else None
+        )
+        families, quality_probs = fuse_family_probabilities(orig_probs, harm_probs, bass_probs)
+
+    segments = decode_segments(families, quality_probs, large_vocabulary=large_vocabulary)
     return segments, round(estimated * 100, 1)
 
 
@@ -182,6 +220,10 @@ SAMPLE_RATE = 22050
 # varias y se queda la que deja al modelo más seguro. Medido en
 # tests/tuning/experiment.py contra el umbral de 20 cents que había antes.
 TUNING_SPREAD = 0.10
+# BTC resta una media fija al log-CQT; masters comprimidos (>0.20 RMS) salen de su rango.
+MAX_RMS = 0.20
+HARMONIC_UPPER_WEIGHT = 0.35
+FUSION_WEIGHTS = (0.5, 1.0, 0.5)
 
 
 def load_audio(audio_path: str | Path) -> np.ndarray:
@@ -189,6 +231,25 @@ def load_audio(audio_path: str | Path) -> np.ndarray:
 
     wav, _ = librosa.load(str(audio_path), sr=SAMPLE_RATE, mono=True)
     return wav
+
+
+def cap_rms(wav: np.ndarray, max_rms: float = MAX_RMS) -> np.ndarray:
+    rms = float(np.sqrt(np.mean(wav ** 2))) if len(wav) else 0.0
+    return wav * (max_rms / rms) if rms > max_rms else wav
+
+
+def _sum_stems(stems: dict[str, Path], names: tuple[str, ...]) -> np.ndarray | None:
+    total = None
+    for name in names:
+        if name not in stems:
+            continue
+        wav = load_audio(stems[name])
+        if total is None:
+            total = wav
+        else:
+            length = min(len(total), len(wav))
+            total = total[:length] + wav[:length]
+    return total
 
 
 def estimate_tuning(wav: np.ndarray) -> float:
@@ -211,7 +272,7 @@ def cqt_features(audio: str | Path | np.ndarray, tuning: float = 0.0) -> np.ndar
     """
     import librosa
 
-    wav = audio if isinstance(audio, np.ndarray) else load_audio(audio)
+    wav = cap_rms(audio if isinstance(audio, np.ndarray) else load_audio(audio))
 
     def cqt(chunk: np.ndarray) -> np.ndarray:
         # La CQT de BTC tiene 2 casillas por semitono.
@@ -319,20 +380,118 @@ def to_families(probs: np.ndarray) -> np.ndarray:
     return families / families.sum(axis=1, keepdims=True)
 
 
-def smooth(probs: np.ndarray, self_probability: float) -> np.ndarray:
-    """
-    Camino de Viterbi sobre probabilidades [T, estados].
+def _project_bass_root(poly_families: np.ndarray, bass_families: np.ndarray) -> np.ndarray:
+    projected = np.zeros_like(poly_families)
+    projected[:, FAMILY_N] = bass_families[:, FAMILY_N]
+    for root in range(12):
+        idx = [2 * root, 2 * root + 1, AUG_OFFSET + root, DIM_OFFSET + root]
+        bass_mass = bass_families[:, idx].sum(axis=1)
+        # El bajo monofónico fija la raíz; el modo (maj/min/aug/dim) viene de la mezcla polifónica.
+        ratio = poly_families[:, idx] + 0.02 * bass_families[:, idx] + 1e-9
+        ratio /= ratio.sum(axis=1, keepdims=True)
+        projected[:, idx] = bass_mass[:, None] * ratio
+    return projected
 
-    Cambiar de acorde "cuesta": con `self_probability` alta, un frame dudoso
-    no alcanza a pagar dos cambios y el fantasma desaparece. Un cambio real
-    sostenido varios frames sí lo paga.
-    """
-    import librosa
 
-    transition = librosa.sequence.transition_loop(probs.shape[1], self_probability)
-    return librosa.sequence.viterbi_discriminative(
-        np.ascontiguousarray(probs.T), transition
+def fuse_family_probabilities(
+    orig_probs: np.ndarray,
+    harm_probs: np.ndarray,
+    bass_probs: np.ndarray | None = None,
+    weights: tuple[float, float, float] = FUSION_WEIGHTS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Combina probabilidades por frame ponderadas por confianza cuadrática.
+
+    Si la mezcla original es globalmente más incierta que la armónica (p. ej.
+    por batería fuerte), su peso baja por razón de incertidumbre al cuadrado.
+    El bajo solo aporta raíz (proyectada sobre el modo polifónico) y nunca entra
+    en las probabilidades de calidad, para no diluir séptimas hacia tríadas.
+    """
+    length = min(
+        len(orig_probs),
+        len(harm_probs),
+        len(bass_probs) if bass_probs is not None else len(orig_probs),
     )
+    if length == 0:
+        return np.zeros((0, FAMILIES)), np.zeros((0, orig_probs.shape[1]))
+
+    orig = orig_probs[:length]
+    harm = harm_probs[:length]
+    w_orig, w_harm, w_bass = weights
+
+    f_orig = to_families(orig)
+    f_harm = to_families(harm)
+    err_orig = max(1.0 - float(f_orig.max(axis=1).mean()), 1e-4)
+    err_harm = max(1.0 - float(f_harm.max(axis=1).mean()), 1e-4)
+    w_orig_eff = w_orig * min(1.0, (err_harm / err_orig) ** 2)
+
+    harm_silent = f_harm[:, FAMILY_N] > 0.7
+    c_orig = np.where(harm_silent, f_orig.max(axis=1), np.maximum(f_orig[:, :FAMILY_N].max(axis=1), 1e-4))
+    c_harm = np.where(harm_silent, f_harm.max(axis=1), np.maximum(f_harm[:, :FAMILY_N].max(axis=1), 1e-4))
+
+    poly_parts = [f_orig, f_harm]
+    poly_weights = [w_orig_eff * (c_orig ** 2), w_harm * (c_harm ** 2)]
+    poly_sum = np.sum(poly_weights, axis=0)[:, None]
+    poly_families = sum(w[:, None] * f for w, f in zip(poly_weights, poly_parts)) / poly_sum
+
+    parts = list(poly_parts)
+    part_weights = list(poly_weights)
+    if bass_probs is not None and w_bass > 0:
+        f_bass = to_families(bass_probs[:length])
+        c_bass = np.where(harm_silent, 0.0, np.maximum(f_bass[:, :FAMILY_N].max(axis=1), 1e-4))
+        parts.append(_project_bass_root(poly_families, f_bass))
+        part_weights.append(w_bass * (c_bass ** 2))
+
+    weight_sum = np.sum(part_weights, axis=0)[:, None]
+    families = sum(w[:, None] * f for w, f in zip(part_weights, parts)) / weight_sum
+    quality_probs = (w_orig_eff * orig + w_harm * harm) / max(w_orig_eff + w_harm, 1e-9)
+    return families, quality_probs
+
+
+def decode_segments(
+    families: np.ndarray,
+    large_probs: np.ndarray,
+    large_vocabulary: bool = LARGE_VOCABULARY,
+) -> list[dict]:
+    path = smooth(families, CHANGE_PENALTY)
+    if not large_vocabulary:
+        return path_to_segments(path, lambda family, _: simple_label(family))
+    return path_to_segments(
+        path, lambda family, frames: assign_quality(family, large_probs[frames], QUALITY_MARGIN)
+    )
+
+
+def smooth(probs: np.ndarray, change_penalty: float = CHANGE_PENALTY) -> np.ndarray:
+    """
+    Camino óptimo en espacio de probabilidad sobre [T, estados].
+
+    Maximiza la probabilidad acumulada menos `change_penalty` por cada cambio
+    de acorde. En [0, 1] el costo no depende del número de estados y ningún
+    frame aislado aporta más de 1.0, así que un blip no vence a `change_penalty > 1`
+    mientras los acordes reales cortos con notas compartidas sí sobreviven.
+    """
+    frames, states = probs.shape
+    if frames == 0:
+        return np.empty(0, dtype=np.int64)
+
+    dp = np.empty((frames, states), dtype=np.float64)
+    back = np.empty((frames, states), dtype=np.int32)
+    dp[0] = probs[0]
+    indices = np.arange(states, dtype=np.int32)
+
+    for t in range(1, frames):
+        prev = dp[t - 1]
+        best = int(prev.argmax())
+        switch = prev[best] - change_penalty
+        stay = prev >= switch
+        dp[t] = np.where(stay, prev, switch) + probs[t]
+        back[t] = np.where(stay, indices, best)
+
+    path = np.empty(frames, dtype=np.int64)
+    path[-1] = int(dp[-1].argmax())
+    for t in range(frames - 2, -1, -1):
+        path[t] = back[t + 1, path[t + 1]]
+    return path
 
 
 def beat_pool(probs: np.ndarray, beats: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
