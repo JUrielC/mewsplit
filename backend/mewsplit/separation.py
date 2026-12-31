@@ -78,14 +78,136 @@ def separate(
     # la única forma de capturar el progreso es parchear apply_model para que
     # inyecte nuestro callback. Se restaura al terminar.
     patched = _patch_progress(on_progress)
+    capture = _capture_raw_stems(separator, output_dir)
 
     try:
         with _timed(timer, "separation"):
             produced = separator.separate(str(audio_path))
+            if capture.active:
+                produced = capture.write_reconciled()
     finally:
+        capture.restore()
         patched.restore()
 
     return _map_stems(produced, output_dir)
+
+
+def _canonical_stem_name(raw_name: str) -> str:
+    lower = raw_name.lower()
+    for candidate in _STEM_NAMES:
+        if candidate in lower:
+            return candidate
+    return raw_name
+
+
+def reconcile_stems(
+    mix: np.ndarray,
+    stems: dict[str, np.ndarray],
+    residual_stem: str = "other",
+) -> dict[str, np.ndarray]:
+    """
+    Asegura que los stems sumen la mezcla original sin desbalancear ganancias.
+
+    Demucs predice cada cabeza por separado y descarta un pequeño residuo; si
+    existe `residual_stem`, ese resto se pliega ahí. Si algún stem o la suma
+    superan 1.0, todos se escalan con el mismo factor para conservar balance y
+    cancelación de fase (en vez de normalizar cada stem por separado).
+    """
+    if not stems:
+        return {}
+
+    min_len = min(len(mix), *(len(wave) for wave in stems.values()))
+    mix_f32 = np.asarray(mix[:min_len], dtype=np.float32)
+    reconciled = {
+        name: np.asarray(wave[:min_len], dtype=np.float32).copy()
+        for name, wave in stems.items()
+    }
+
+    if residual_stem in reconciled:
+        residual = mix_f32 - sum(reconciled.values())
+        reconciled[residual_stem] = reconciled[residual_stem] + residual
+
+    summed = sum(reconciled.values())
+    peak = max(
+        float(np.max(np.abs(summed))),
+        *(float(np.max(np.abs(wave))) for wave in reconciled.values()),
+    )
+    if peak > 1.0:
+        scale = np.float32(1.0 / peak)
+        reconciled = {name: wave * scale for name, wave in reconciled.items()}
+
+    return reconciled
+
+
+class _capture_raw_stems:
+    """
+    Intercepta la mezcla de entrada y los stems float32 antes de que
+    audio-separator normalice cada pista por separado a 0.9.
+    """
+
+    def __init__(self, separator, output_dir: Path) -> None:
+        self._model = getattr(separator, "model_instance", None)
+        self._output_dir = output_dir
+        self._orig_prepare = None
+        self._orig_final = None
+        self._mix: np.ndarray | None = None
+        self._stems: dict[str, np.ndarray] = {}
+        self._paths: dict[str, Path] = {}
+
+        if self._model is None or not (
+            hasattr(self._model, "prepare_mix") and hasattr(self._model, "final_process")
+        ):
+            return
+
+        self._orig_prepare = self._model.prepare_mix
+        self._orig_final = self._model.final_process
+
+        def hooked_prepare(mix):
+            prepared = self._orig_prepare(mix)
+            # prepare_mix devuelve [canales, muestras]; final_process recibe [muestras, canales].
+            self._mix = np.asarray(prepared, dtype=np.float32).T.copy()
+            return prepared
+
+        def hooked_final(stem_path, source, stem_name):
+            if self._mix is None:
+                return self._orig_final(stem_path, source, stem_name)
+            name = _canonical_stem_name(stem_name)
+            path = Path(stem_path)
+            if not path.is_absolute():
+                path = self._output_dir / path
+            self._stems[name] = np.asarray(source, dtype=np.float32).copy()
+            self._paths[name] = path
+            return {stem_name: source}
+
+        self._model.prepare_mix = hooked_prepare
+        self._model.final_process = hooked_final
+
+    @property
+    def active(self) -> bool:
+        return self._mix is not None and bool(self._stems)
+
+    def write_reconciled(self) -> list[str]:
+        assert self._mix is not None
+        reconciled = reconcile_stems(self._mix, self._stems)
+        sample_rate = int(getattr(self._model, "sample_rate", 44100))
+        bit_depth = getattr(self._model, "input_bit_depth", 16) or 16
+        subtype = "PCM_24" if bit_depth >= 24 else "PCM_16"
+
+        written: list[str] = []
+        for name, wave in reconciled.items():
+            path = self._paths[name]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(path), wave, sample_rate, subtype=subtype)
+            written.append(str(path))
+        return written
+
+    def restore(self) -> None:
+        if self._model is None:
+            return
+        if self._orig_prepare is not None:
+            self._model.prepare_mix = self._orig_prepare
+        if self._orig_final is not None:
+            self._model.final_process = self._orig_final
 
 
 def _map_stems(produced, output_dir: Path) -> dict[str, Path]:
@@ -101,13 +223,8 @@ def _map_stems(produced, output_dir: Path) -> dict[str, Path]:
         if not path.exists():
             continue
 
-        name = path.stem.lower()
-        for candidate in _STEM_NAMES:
-            if candidate in name:
-                stems[candidate] = path
-                break
-        else:
-            stems[path.stem] = path
+        name = _canonical_stem_name(path.stem)
+        stems[name] = path
     return stems
 
 
